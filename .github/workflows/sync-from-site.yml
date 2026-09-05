@@ -1,0 +1,29 @@
+name: sync-from-site
+# 配布サイトの latest.zip を取り込んで、差分があればコミットする。
+# 毎日 06:17 JST と、Actions タブの「Run workflow」で動く。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 21 * * *"
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch latest.zip
+        run: |
+          curl -fsSL -o /tmp/latest.zip https://template.reanic.page/latest.zip
+          rm -rf /tmp/unpacked && mkdir /tmp/unpacked && unzip -q /tmp/latest.zip -d /tmp/unpacked
+      - name: Replace files (keep .git and .github)
+        run: |
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -a /tmp/unpacked/. .
+      - name: Commit if changed
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "no change"; exit 0; fi
+          ver=$(grep -o 'claude-workspace-template v[0-9.]*（[0-9-]*）' CLAUDE.md | head -1)
+          git -c user.name="butler-automata sync" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "配布物を取り込み: ${ver:-latest}"
+          git push

@@ -1,6 +1,6 @@
 # HANDOVER — このワークスペースを初期化する手順（Claude Code が読む）
 
-<!-- claude-workspace-template v1.0.5（2026-09-05） -->
+<!-- claude-workspace-template v1.0.6（2026-09-09） -->
 
 **読者は Claude Code。** 利用者が「`HANDOVER.md` を読んで、書いてあるとおりに初期化して」と頼んだセッション、または
 配布ページの一言「https://template.reanic.page にアクセスして、私の執事をここに呼んで」を貼ったセッションで読む。
@@ -42,7 +42,7 @@
 pwd; git rev-parse --show-toplevel 2>&1; ls -a
 echo "REMOTE=${CLAUDE_CODE_REMOTE_SESSION_ID:-}"; echo "PROJECT_DIR=${CLAUDE_PROJECT_DIR:-}"
 python3 --version; git --version; command -v jq || echo "jq: なし(不要)"
-git remote -v; git branch --show-current
+git remote -v; git branch --show-current; git rev-parse --git-common-dir; git --version
 ```
 
 | 見るもの | 判定 |
@@ -50,8 +50,9 @@ git remote -v; git branch --show-current
 | `CLAUDE_CODE_REMOTE_SESSION_ID` が入っている | **クラウド版**（claude.ai/code）。末尾の「クラウド版の補足」を読む |
 | 入っていない | **デスクトップ版**（CLI／VS Code拡張）。「デスクトップ版の補足」を読む |
 | `pwd` がリポジトリの中（`git rev-parse --show-toplevel` が成功する） | 通常。フックは動く |
-| `pwd` がリポジトリの**親**で、複数のリポジトリが並んでいる | **複数リポジトリのセッション。フックは動かない。** 初期化は続けてよいが、5章の動作確認は「このリポジトリだけを選んだ新しいセッション」でやるよう利用者に伝える |
-| `python3` が無い | 止まる。フックと点検は python3 に依存する（`jq` は無くてよい） |
+| `pwd` がリポジトリの**親**で、複数のリポジトリが並んでいる | **複数リポジトリのセッション。フックは動かない。** 先に `cd <このリポジトリ>` してから2章以降を実行する。初期化は続けてよいが、6章の「新しいセッションで確かめる」は「このリポジトリだけを選んだ新しいセッション」でやるよう利用者に伝える |
+| `python3` も `python` も無い（Windows でありうる） | 記憶の注入は素の bash でも動くが、点検（`index-health.py`）と記録漏れの検知（`record-check.py`）は Python が要る。6章の報告で Python の導入を頼む（`winget install -e --id Python.Python.3.12`、または Microsoft Store の Python。入れたらアプリを再起動） |
+| `git --version` が 2.28 未満 | `git init -b` が使えない。2章の代替コマンドを使う（動作はする） |
 | `git rev-parse --show-toplevel` が失敗する（Git 管理されていないフォルダ） | デスクトップ版でありうる。`git init -b main` してから続ける（手元だけの運用でも履歴は要る） |
 | `git rev-parse --git-common-dir` が `.git` 以外を指す（例: `.claude/worktrees/…` の中） | **worktree のセッション**（デスクトップアプリの既定）。ブランチは自動で切られている。`main` へのマージは元のフォルダで行う（「デスクトップ版の補足」） |
 | `git remote -v` が空 | **リモート無し**の運用（デスクトップ版。GitHub にもオンプレミスの Git サーバにも置かない）。push の手順を省き、6章でバックアップを勧める |
@@ -66,7 +67,8 @@ git remote -v; git branch --show-current
 
       unzip -l <zip> | head -20            # ルート直下に CLAUDE.md と .claude/ があること
       unzip -o <zip> -d "$(git rev-parse --show-toplevel)"
-      # リポジトリ直下に置かれていた zip は展開後に消す:  git rm -q <zip>
+      # リポジトリ直下に置かれていた zip は展開後に消す（追跡済みでも未追跡でも）:
+      git rm -q <zip> 2>/dev/null || rm -f <zip>
 
 - **(c) 何も無いが、配布元に到達できる**（パソコン版で、空のフォルダを選んだだけの状態など） → 取得して展開する:
 
@@ -74,7 +76,9 @@ git remote -v; git branch --show-current
       unzip -l /tmp/butler-automata.zip | head -20     # ルート直下に CLAUDE.md と .claude/ があること
       unzip -o /tmp/butler-automata.zip -d . && rm /tmp/butler-automata.zip
 
-  `unzip` が無ければ `python3 -m zipfile -e /tmp/butler-automata.zip .`。Git 管理されていないフォルダなら先に `git init -b main`。
+  `unzip` が無ければ `python3 -m zipfile -e /tmp/butler-automata.zip .`。Git 管理されていないフォルダなら先に
+  `git init -b main 2>/dev/null || { git init && git symbolic-ref HEAD refs/heads/main; }`（古い git は `-b` が無い）。
+  取得した zip の `sha256sum`（macOS は `shasum -a 256`）を控え、6章の報告に書く（利用者が種リポジトリの `SHA256SUMS` と見比べられる）。
   **`git` が無い**（Windows で `git --version` が失敗する）なら、利用者に Git for Windows を入れてもらう
   （`winget install --id Git.Git -e --source winget`。Claude Desktop はその後に再起動が要る）。
 - **(d) 何も無く、配布元にも到達できない**（ネットワークが閉じている） → 利用者に「配布元から zip をダウンロードして、このチャットに添付するか、リポジトリに展開してください」と頼んで止まる。
@@ -82,9 +86,14 @@ git remote -v; git branch --show-current
 揃ったら整える:
 
 ```
-chmod +x .claude/hooks/session-start.sh .claude/hooks/record-check.py tools/*.py tools/*.sh
+chmod +x .claude/hooks/*.sh .claude/hooks/*.py tools/*.py tools/*.sh
 grep -rl $'\r' .claude tools CLAUDE.md memory research 2>/dev/null || echo "CRLFなし"   # 何も出なければ正常
-git add -A && git status --short | head
+# 種リポジトリの同期用ワークフローが複製されていたら消す（利用者のリポジトリでは要らない。種リポジトリ以外では動かない作りだが、念のため）
+[ -e .github/workflows/sync-from-site.yml ] && { git rm -rq .github/workflows/sync-from-site.yml 2>/dev/null || rm -rf .github/workflows/sync-from-site.yml; }
+git add -A
+# Windows（core.fileMode=false）でも索引側の実行ビットを立てる。これが無いと、クラウドや Linux に持ち込んだときフックが動かない
+git update-index --chmod=+x .claude/hooks/session-start.sh .claude/hooks/record-check.sh .claude/hooks/record-check.py tools/index-health.py tools/make-standalone.py tools/private-notes.sh tools/setup-script.sh
+git status --short | head
 ```
 
 CRLF のファイルが出たら `sed -i 's/\r$//' <ファイル>` で直す（Windows側で展開すると混入することがある）。
@@ -94,15 +103,18 @@ CRLF のファイルが出たら `sed -i 's/\r$//' <ファイル>` で直す（W
 次の3点を**1つのメッセージで**聞く。既定値を示し、「全部そのままで」と答えられるようにする。**答えが無い・分からないと言われたら既定で進める**（聞き直さない）:
 
 1. **ワークスペースの名前** — `CLAUDE.md` の1行目の見出し。既定はリポジトリ名。
-2. **個人情報を記録に書いてよいか** — 既定は「リポジトリが private なら書いてよい」（`CLAUDE.md`「注意事項」）。
-   「書かない」なら、その節を「住所・勤務先などの個人情報は書かない。必要なら伏せ字にする」に書き換える。
+2. **このリポジトリは Private か**（GitHub でリポジトリ名の横に「Private」と出る。手元だけで GitHub に置かないなら「手元だけ」）。
+   **答えが「Private」か「手元だけ」のときだけ**、個人情報（住所・勤務先など）を記録してよい既定にする。
+   「Public」「分からない」「無回答」のときは安全側に倒し、`CLAUDE.md`「注意事項」を「個人情報は書かない。必要なら伏せ字にする」に書き換える
+   （後で Private と分かれば戻せる）。`git remote -v` が空ならリモート無し＝手元だけ、と判定してよい。
 3. **コネクタの線引き** — 既定は `CLAUDE.md`「コネクタ」の表（メールは下書きまで・カレンダーは読み取りのみ・タスクは印付きで読み書き）。
    接続する予定が無ければそのままでよい。
 
 答えを受けたら反映する:
 
 - `CLAUDE.md` の見出し（`# claude-workspace`）を名前に置き換える。
-- `memory/ACCURACY-LOG.md` の `最終見直し: 2026-09-02` を**今日の日付**にする（90日タイマーの起点）。
+- `memory/ACCURACY-LOG.md` の「最終見直し:」の行を**今日の日付**にする（90日タイマーの起点）:
+  `python3 -c "import re,pathlib,datetime;p=pathlib.Path('memory/ACCURACY-LOG.md');p.write_text(re.sub(r'^最終見直し: .*','最終見直し: '+datetime.date.today().isoformat(),p.read_text(encoding='utf-8'),count=1,flags=re.M),encoding='utf-8')"`
 - `memory/REPOS.md` の1行目の `（このワークスペース）` をリポジトリ名にする。
 - 2・3で既定から変えた場合は該当節を書き換える。
 
@@ -112,14 +124,15 @@ CRLF のファイルが出たら `sed -i 's/\r$//' <ファイル>` で直す（W
 だから手で実行して確かめる:
 
 ```
-bash -n .claude/hooks/session-start.sh && python3 -m py_compile .claude/hooks/record-check.py tools/index-health.py && echo "構文OK"
+bash -n .claude/hooks/session-start.sh .claude/hooks/record-check.sh && python3 -m py_compile .claude/hooks/record-check.py tools/index-health.py && echo "構文OK"
+git ls-files -s .claude/hooks tools | grep -v '^100755' | grep -E '\.(sh|py)$' && echo "実行ビットが立っていないファイルがある（2章の update-index をやり直す）" || echo "実行ビットOK"
 python3 -c 'import json; json.load(open(".claude/settings.json")); print("settings.json OK")'
 printf '{"session_id":"handover-test"}' | CLAUDE_PROJECT_DIR="$(pwd)" .claude/hooks/session-start.sh \
   | python3 -c 'import json,sys; c=json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"]; print(len(c),"字を注入"); print(c[:300])'
 ls .claude/state/            # handover-test.base と notes-chars ができている
 rm -f .claude/state/handover-test.base
 python3 tools/index-health.py    # 「INDEX健全性: 問題なし(…)」が出ること
-echo '{}' | .claude/hooks/record-check.py; echo "record-check exit=$?"   # 0 であること(判断材料が無いので黙って通る)
+echo '{}' | .claude/hooks/record-check.sh; echo "record-check exit=$?"   # 0 であること(判断材料が無いので黙って通る)
 ```
 
 期待どおりでなければ、原因を調べて直してから先へ進む（直せなければ報告して止まる）。
@@ -129,15 +142,15 @@ echo '{}' | .claude/hooks/record-check.py; echo "record-check exit=$?"   # 0 で
 
 1. `memory/YYYY-MM-DD-setup.md` を作る（今日の日付）。内容: テンプレートの版、判定した環境、3章で決めたこと、
    有効化していない任意モジュール、利用者にやってもらうこと（6章）。
-2. `memory/INDEX.md` の表に1行足す: `| YYYY-MM-DD | このワークスペースを初期化した（テンプレート v1.0.5） | [詳細](YYYY-MM-DD-setup.md) |`
+2. `memory/INDEX.md` の表に1行足す: `| YYYY-MM-DD | このワークスペースを初期化した（テンプレート v1.0.6） | [詳細](YYYY-MM-DD-setup.md) |`
 3. `git mv HANDOVER.md tools/HANDOVER.md`（初期化後の置き場。`CLAUDE.md` はこの場所を指している）。
-4. コミットする。メッセージは `初期化: claude-workspace-template v1.0.5 を導入`。
+4. コミットする。メッセージは `初期化: claude-workspace-template v1.0.6 を導入`。
    - クラウド版: ハーネスが指定した作業ブランチでコミット → `CLAUDE.md`「運用ルール」の手順で `main` にマージして push。
    - デスクトップ版: 最初のコミットは `main` に直接でよい。以後はブランチを切る（補足を参照）。リモートがあれば push する
      （リモート名や既定ブランチ名が `origin` `main` でなければ読み替える）。
    - **リモートが無い**（`git remote -v` が空）場合は、コミットだけで終わる。push は要らない。6章の報告にバックアップの取り方を含める。
    - **worktree のセッション**では、いまのブランチ（`worktree-<名前>`）にコミットし、`main` へのマージは元のフォルダに対して行う
-     （`git checkout main` は失敗する。手順は「デスクトップ版の補足」）。
+     （`git checkout main` は失敗する。手順は「デスクトップ版の補足」——**元のフォルダが `main` にいて未コミットの変更が無いことを確かめてから**）。
 
 ## 6. 利用者にやってもらうこと（報告に含める）
 
@@ -226,7 +239,9 @@ echo '{}' | .claude/hooks/record-check.py; echo "record-check exit=$?"   # 0 で
 
 ## デスクトップ版（CLI・VS Code拡張）の補足
 
-- **前提**: Claude Code の CLI（`claude`）か VS Code 拡張、`git`、`python3`。`jq` は不要。
+- **前提**: Claude Code の CLI（`claude`）か VS Code 拡張か Claude Desktop、`git`、Python 3（`python3` か `python`）。`jq` は不要。
+  **Windows（Claude Desktop・Git Bash）**: Git for Windows に Python は付かないので別に入れる（`winget install -e --id Python.Python.3.12` か Microsoft Store）。
+  無くても記憶の注入は動くが、点検と記録漏れの検知が働かない。macOS で `timeout` が無い場合は遅れ検知が git 側の低速判定で代替される（`brew install coreutils` で本来の形）。
 - **リモートは任意**: GitHub でなくてよい。オンプレミスの Gitea や GitLab などの Git サーバでも、リモート無し（手元だけ）でもよい。
   フックの遅れ検知は `main` の追跡先（無ければ最初のリモート）を見るので、リモート名が `origin` でなくても動き、
   リモートが無ければ何もしない。`CLAUDE.md`「運用ルール」の fetch／push の行は環境に合わせて読み替える（無ければ省く）。
@@ -237,14 +252,20 @@ echo '{}' | .claude/hooks/record-check.py; echo "record-check exit=$?"   # 0 で
 - **導入物**: `tools/setup-script.sh` の中身を参考に、必要なものだけ手で入れる（`sudo apt install poppler-utils age` など）。
 - **Artifact が無い**: レポートは `python3 tools/make-standalone.py research/<slug>/report.html` で包んでブラウザで開く。
   READMEには `report.html（ローカル閲覧）` と書く（`tools/index-health.py` はこの語を公開済みとみなす）。
-- **Routine が無い**: 棚卸しは、フックの警告を見たセッションで「`tools/index-tidy.md` の手順で棚卸しして」と頼む。
+- **クラウド版の Routine は無い**（Claude Desktop 自体にはローカルの予約実行があるが、本雛形では未検証）。棚卸しは、フックの警告を見たセッションで「`tools/index-tidy.md` の手順で棚卸しして」と頼む。
 - **作業ブランチ**: セッションの最初に `git checkout -b claude/$(date +%Y%m%d)-<短い説明>` を切り、終わりに
   `git checkout main && git merge --no-ff <ブランチ>` で戻す（`git log --first-parent main` がセッション一覧になる）。
 - **worktree のセッション**（デスクトップアプリは新しいセッションごとに自動で `.claude/worktrees/<名前>/` に作る。CLI は `claude --worktree <名前>`）:
   ブランチ `worktree-<名前>` が自動で切られているので、上の `checkout -b` は要らない。**worktree の中では `git checkout main` ができない**
-  （`main` は元のフォルダが開いている）ので、マージは元のフォルダに対して行う:
-  `git -C "$(git worktree list --porcelain | head -1 | cut -d' ' -f2-)" merge --no-ff worktree-<名前>`。
-  既定では `origin/main` から枝分かれする（設定 `worktree.baseRef`。リモートの無い運用で作成に失敗するなら `head` にする）。
+  （`main` は元のフォルダが開いている）ので、マージは元のフォルダに対して行う。**元のフォルダが `main` にいて、未コミットの変更が無いことを確かめてから**
+  （違っていたら推測で進まず、利用者に報告して止まる）:
+
+      MAIN="$(git worktree list --porcelain | head -1 | cut -d' ' -f2-)"
+      [ "$(git -C "$MAIN" branch --show-current)" = main ] && [ -z "$(git -C "$MAIN" status --porcelain)" ] \
+        && git -C "$MAIN" merge --no-ff worktree-<名前> || echo "元のフォルダが main でないか、未コミットの変更がある"
+
+  既定では `origin/main` から枝分かれする。リモートの無い運用で worktree の作成に失敗する古い版では、
+  `.claude/settings.json` に `"worktree": {"baseRef": "head"}` を足す（2.1.208 以降はリモート無しでも自動でローカル HEAD から作られる）。
   フック2本はフック入力の `cwd` から根を求めるので、worktree 側の索引・状態・コミットで判定する。`.claude/worktrees/` は `.gitignore` 済み。
 - **クラウドのセッションを PC に引き継ぐ**: `claude --teleport <セッションID>`（同一アカウント・同じリポジトリ・作業ツリーがクリーン・
   ブランチが push 済みが前提）。逆方向は不可。

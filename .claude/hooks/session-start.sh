@@ -4,7 +4,7 @@ set -euo pipefail
 # ==========================================================================
 # SessionStart フック
 #
-#   (0) JSONの読み書きに jq か python3 のどちらかを使う
+#   (0) JSONの読み書きは jq → python3/python → 素の bash の順で使えるものを選ぶ
 #   (1) セッション開始時のHEADを控える(Stopフックの基準点)
 #   (2) 他セッションの記録に遅れていないかを見る
 #   (3) memory/INDEX.md と research/INDEX.md を additionalContext として注入する
@@ -25,57 +25,73 @@ hook_input="$(cat 2>/dev/null || true)"
 # --------------------------------------------------------------------------
 have() { command -v "$1" >/dev/null 2>&1; }
 
-read_session_id() {
+# python3 が無い環境(Windows の Git Bash など)では python を探す。見つからなければ空。
+# 出力は常に UTF-8 で書く(日本語 Windows のパイプは cp932 になり、'—' や '⚠' で
+# UnicodeEncodeError を起こして注入が 0 バイトになる)。
+export PYTHONIOENCODING=utf-8 PYTHONUTF8=1
+PY=""
+if have python3; then
+  PY=python3
+elif have python && python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+  PY=python
+fi
+have_py() { [ -n "$PY" ]; }
+
+# 素の bash で文字数を数える(python が無いときの切り詰め用)には UTF-8 ロケールが要る。
+# 無い環境(ロケールが C のまま)ではバイト数で数えることになり、安全側(短め)に切れる。
+for loc in C.UTF-8 en_US.UTF-8 ja_JP.UTF-8; do
+  if [ "$(LC_ALL=$loc bash -c 'x="あ"; printf %s "${#x}"' 2>/dev/null)" = 1 ]; then export LC_ALL="$loc"; break; fi
+done
+
+# timeout が無い環境(macOS 標準)では gtimeout(Homebrew coreutils)を探し、どちらも無ければ空。
+TIMEOUT=""
+if have timeout; then TIMEOUT=timeout; elif have gtimeout; then TIMEOUT=gtimeout; fi
+
+# フック入力(JSON)から1つの文字列を取り出す。jq → python → 素の bash(簡易)の順。
+json_field() {  # $1 = キー名
   if have jq; then
-    printf '%s' "$hook_input" | jq -r '.session_id // empty' 2>/dev/null || true
-  elif have python3; then
-    printf '%s' "$hook_input" | python3 -c '
+    printf '%s' "$hook_input" | jq -r --arg k "$1" '.[$k] // empty' 2>/dev/null || true
+  elif have_py; then
+    printf '%s' "$hook_input" | "$PY" -c '
 import json, sys
 try:
-    print(json.load(sys.stdin).get("session_id") or "")
+    v = json.load(sys.stdin).get(sys.argv[1]) or ""
+    sys.stdout.buffer.write(str(v).encode("utf-8"))
 except Exception:
     pass
-' 2>/dev/null || true
+' "$1" 2>/dev/null || true
+  else
+    # 最後の手段: "key":"value" の素朴な取り出し(エスケープを含まない値だけ扱える)
+    printf '%s' "$hook_input" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
   fi
 }
+read_session_id() { json_field session_id; }
+read_cwd() { json_field cwd; }
 
-read_cwd() {
-  if have jq; then
-    printf '%s' "$hook_input" | jq -r '.cwd // empty' 2>/dev/null || true
-  elif have python3; then
-    printf '%s' "$hook_input" | python3 -c '
-import json, sys
-try:
-    print(json.load(sys.stdin).get("cwd") or "")
-except Exception:
-    pass
-' 2>/dev/null || true
-  fi
+# JSON 文字列のエスケープ(jq も python も無いときの最後の手段)。
+json_escape() {
+  local s="$1"
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
+  printf '%s' "$s"
 }
 
-# 注入する本文は環境変数で渡す(引数だとクォートで壊れやすいため)。
+# 注入する本文は標準入力(パイプ)か一時ファイルで渡す。環境変数や引数で渡すと、索引が
+# 約43,000字(1引数 128KiB)を超えたところで "Argument list too long" になり注入が丸ごと消える。
+# 同じ理由で本文を export しない(子プロセスの環境にも同じ上限が掛かる)。
 emit_context() {
   if have jq; then
-    jq -n --arg content "$CONTEXT" '{
-      hookSpecificOutput: {
-        hookEventName: "SessionStart",
-        additionalContext: $content
-      }
-    }'
-  elif have python3; then
-    python3 -c '
-import json, os
-print(json.dumps({
-    "hookSpecificOutput": {
-        "hookEventName": "SessionStart",
-        "additionalContext": os.environ["CONTEXT"],
-    }
-}, ensure_ascii=False))
+    local tmp; tmp="$(mktemp 2>/dev/null || printf '%s' "$ROOT/.claude/state/context.$$")"
+    printf '%s' "$CONTEXT" > "$tmp"
+    jq -n --rawfile content "$tmp" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $content}}'
+    rm -f "$tmp"
+  elif have_py; then
+    printf '%s' "$CONTEXT" | "$PY" -c '
+import json, sys
+s = sys.stdin.buffer.read().decode("utf-8")
+sys.stdout.buffer.write(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": s}}, ensure_ascii=False).encode("utf-8"))
 '
   else
-    echo "session-start.sh: jq も python3 も見つからず、記憶を注入できません。" >&2
-    echo "  → WSL なら 'sudo apt install jq' で解決します。" >&2
-    exit 2
+    printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}' "$(json_escape "$CONTEXT")"
   fi
 }
 
@@ -135,7 +151,7 @@ fi
 # 失敗しても注入は続行する。
 # --------------------------------------------------------------------------
 behind_note=""
-if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && have timeout; then
+if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
   # リモートが無い運用(手元だけ・push しない)では何もしない。
   # あるなら main の追跡先(無ければ現在のブランチの追跡先、それも無ければ最初のリモートの main)を見る。
   # GitHub でも Gitea などの自前サーバでも同じ(リモート名・ブランチ名を決め打ちしない)。
@@ -146,8 +162,17 @@ if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && have timeout; then
   else
     remote="$(git -C "$ROOT" remote 2>/dev/null | head -1 || true)"; branch="main"
   fi
-  if [ -n "$remote" ] && GIT_TERMINAL_PROMPT=0 timeout 8 git -C "$ROOT" \
-       fetch --quiet "$remote" "$branch" >/dev/null 2>&1; then
+  fetched=0
+  if [ -n "$remote" ]; then
+    if [ -n "$TIMEOUT" ]; then
+      GIT_TERMINAL_PROMPT=0 $TIMEOUT 8 git -C "$ROOT" fetch --quiet "$remote" "$branch" >/dev/null 2>&1 && fetched=1
+    else
+      # timeout が無い環境: 通信が固まったときは git 側の低速判定(8秒)で諦める
+      GIT_TERMINAL_PROMPT=0 git -C "$ROOT" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=8 \
+        fetch --quiet "$remote" "$branch" >/dev/null 2>&1 && fetched=1
+    fi
+  fi
+  if [ "$fetched" = 1 ]; then
     behind="$(git -C "$ROOT" rev-list --count HEAD..FETCH_HEAD -- memory research 2>/dev/null || true)"
     if [ -n "$behind" ] && [ "$behind" -gt 0 ] 2>/dev/null; then
       behind_note="> **注意: \`${remote}/${branch}\` に、この作業ツリーに無い記録が ${behind} コミットぶんあります。**
@@ -177,26 +202,27 @@ setup_note=""
 if [ -n "${CLAUDE_CODE_REMOTE_SESSION_ID:-}" ]; then
   missing=""
   have pdftoppm || missing="poppler-utils"
-  if have python3 && ! python3 -c 'import pymupdf, PIL' >/dev/null 2>&1; then
+  if have_py && ! "$PY" -c 'import pymupdf, PIL' >/dev/null 2>&1; then
     missing="${missing:+${missing} / }pymupdf・pillow"
   fi
   # Officeの3種。無いと Word/Excel/PowerPoint が一切読めない(Readツールはbinaryとして拒否する)。
   # スキル側のSKILL.mdは「preinstalled」前提で書かれているが、この環境には入っていない。
-  if have python3 && ! python3 -c 'import openpyxl, docx, pptx' >/dev/null 2>&1; then
+  if have_py && ! "$PY" -c 'import openpyxl, docx, pptx' >/dev/null 2>&1; then
     missing="${missing:+${missing} / }openpyxl・python-docx・python-pptx"
   fi
   # git-lfs。大きいファイルをGitHubに置く経路。鍵は要らない(プロキシが認証を代行する)。
   have git-lfs || missing="${missing:+${missing} / }git-lfs"
   if [ -n "$missing" ]; then
-    setup_note="> **注意: セットアップスクリプトの導入物が入っていません(不足: ${missing})。**
-> 環境キャッシュでスキップされたか、環境ダイアログ側がまだ古いかのどちらかです。
+    setup_note="> **お知らせ: PDF・Office ファイルを読むための道具がまだ入っていません(不足: ${missing})。**
+> **まだ Setup script を登録していないなら、この案内は正常です**(登録すれば次のセッションから消えます)。
+> 登録済みなのに出る場合は、環境キャッシュでスキップされたか、環境ダイアログ側が古いかのどちらかです。
 > **poppler-utils が無いと \`Read\` ツールはPDFを一切開けません。**
 > **openpyxl・python-docx・python-pptx が無いと Word/Excel/PowerPoint が一切読めません。**
 > 必要になった時点でその場で入れてよい(数秒。**apt は \`apt-get update\` を先に打つこと**):
 > \`apt-get update -qq && apt-get install -y -qq poppler-utils git-lfs\`
 > \`pip install --quiet pymupdf pillow openpyxl python-docx python-pptx\`
-> 恒久対応は環境ダイアログの Setup script 欄の見直し(写しは tools/setup-script.sh)。
-> **これは利用者が手元で実行できる確認ではないので、利用者に確認を依頼しないこと。**"
+> 恒久対応は環境ダイアログの Setup script 欄に tools/setup-script.sh の中身を貼ること。
+> **クラウドのコマンドは利用者が打てないので、確認を依頼しない。上のインストールはこのセッションで実行してよい。**"
   fi
 fi
 
@@ -217,11 +243,11 @@ fi
 # --------------------------------------------------------------------------
 health_note=""
 health_script="$ROOT/tools/index-health.py"
-if have python3 && [ -f "$health_script" ]; then
-  if have timeout; then
-    health_note="$(timeout 5 python3 "$health_script" --quiet 2>/dev/null || true)"
+if have_py && [ -f "$health_script" ]; then
+  if [ -n "$TIMEOUT" ]; then
+    health_note="$($TIMEOUT 5 "$PY" "$health_script" --quiet 2>/dev/null || true)"
   else
-    health_note="$(python3 "$health_script" --quiet 2>/dev/null || true)"
+    health_note="$("$PY" "$health_script" --quiet 2>/dev/null || true)"
   fi
 fi
 
@@ -282,13 +308,13 @@ fi
 #    `.claude/state/` は .gitignore 済みなので、コミットには出ない。
 # --------------------------------------------------------------------------
 notes_state_dir="$ROOT/.claude/state"
-if have python3 && mkdir -p "$notes_state_dir" 2>/dev/null; then
+if have_py && mkdir -p "$notes_state_dir" 2>/dev/null; then
   # 数え方は index-health.py に合わせる: フック出力の全体 − **INDEXファイルの実サイズの和**。
   # `$(cat …)` は末尾の改行を落とすので、$context 側から引くとその分ずれる(実測5字)。
-  CTX="$context" python3 -c '
-import os, pathlib, sys
+  printf '%s' "$context" | "$PY" -c '
+import pathlib, sys
 try:
-    n = len(os.environ["CTX"])
+    n = len(sys.stdin.buffer.read().decode("utf-8"))
     for f in sys.argv[2:]:
         q = pathlib.Path(f)
         if q.is_file():
@@ -323,20 +349,20 @@ fi
 # **何字落としたかと、どこを読み直せばよいかを本文に書く。**
 # 切る場所は末尾(research/INDEX.md の後ろ側)で、行の途中では切らない。
 #
-# python3 が無い環境では切り詰めない(文字数を正しく数える手段が無いため。
-# この環境の `wc -m` はバイト数を返す)。WSLの既定イメージには python3 がある。
+# python が無い環境では bash の文字数(UTF-8 ロケール)で同じ切り方をする。
+# `wc -m` はバイト数を返す環境があるので使わない。
 # --------------------------------------------------------------------------
 INJECT_LIMIT=15800   # 推定上限16,384字に対する安全側の値
 
-if have python3; then
-  context="$(CONTEXT="$context" LIMIT="$INJECT_LIMIT" python3 -c '
+if have_py; then
+  context="$(printf '%s' "$context" | LIMIT="$INJECT_LIMIT" "$PY" -c '
 import os, sys
 
-s = os.environ["CONTEXT"]
+s = sys.stdin.buffer.read().decode("utf-8")
 limit = int(os.environ["LIMIT"])
 
 if len(s) <= limit:
-    sys.stdout.write(s)
+    sys.stdout.buffer.write(s.encode("utf-8"))
     raise SystemExit
 
 banner_tpl = (
@@ -361,13 +387,32 @@ nl = cut.rfind("\n")
 if nl > keep // 2:
     cut = cut[:nl]
 
-sys.stdout.write(
+sys.stdout.buffer.write((
     banner_tpl.format(total=len(s), kept=len(cut))
     + cut
     + footer_tpl.format(dropped=len(s) - len(cut))
-)
+).encode("utf-8"))
 ')"
+elif [ "${#context}" -gt "$INJECT_LIMIT" ]; then
+  total=${#context}
+  keep=$((INJECT_LIMIT - 420))
+  cut="${context:0:$keep}"
+  cut_nl="${cut%$'\n'*}"
+  [ "${#cut_nl}" -gt $((keep / 2)) ] && cut="$cut_nl"
+  context="> **⚠️ 記憶の注入を切り詰めました（全 ${total} 字 → ${#cut} 字）。**
+> ハーネスは約16,384字を超えるフック出力を**先頭2KBのプレビューだけに差し替える**ため、
+> 黙って消えるのを避けてこちら側で先に切っています。
+> **落としたのは末尾（\`research/INDEX.md\` の後ろ側）です。**
+> **既存テーマの続きかどうかを判断する前に、\`research/INDEX.md\` を直接開いてください。**
+> 恒久対応は棚卸し（\`tools/index-tidy.md\`）で字数を戻すこと。
+
+---
+
+${cut}
+
+> **⚠️ 上限のためここで打ち切りました（残り $((total - ${#cut})) 字）。全文は \`research/INDEX.md\` にあります。**
+"
 fi
 
-export CONTEXT="$context"
+CONTEXT="$context"
 emit_context

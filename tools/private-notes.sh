@@ -16,10 +16,18 @@ umask 077
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ENC_DIR="$REPO_ROOT/memory/private"
 RECIPIENTS="$ENC_DIR/recipients.txt"
-WORK="${PRIVATE_NOTES_DIR:-/dev/shm/notes}"
+# 平文の置き場。/dev/shm(メモリ上)があればそこ、無ければ(macOS など) $TMPDIR 配下。
+if [ -n "${PRIVATE_NOTES_DIR:-}" ]; then WORK="$PRIVATE_NOTES_DIR"
+elif [ -d /dev/shm ]; then WORK=/dev/shm/notes
+else WORK="${TMPDIR:-/tmp}/private-notes-${USER:-me}"; fi
 MANIFEST_NAME=".manifest"
 
 die() { printf 'エラー: %s\n' "$*" >&2; exit 1; }
+
+# sha256 は環境で名前が違う(GNU: sha256sum / macOS: shasum -a 256)。どちらも無ければ復号前に止める。
+if command -v sha256sum >/dev/null 2>&1; then sha256() { sha256sum | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then sha256() { shasum -a 256 | cut -d' ' -f1; }
+else die "sha256sum も shasum も見つかりません(平文の変更検知に要る)"; fi
 info() { printf '%s\n' "$*" >&2; }
 
 usage() {
@@ -37,7 +45,7 @@ open / edit の指定:
   --wait      VS Code の窓を閉じたら自動で close する
 
 環境変数:
-  PRIVATE_NOTES_DIR       平文の置き場(既定 /dev/shm/notes。リポジトリの中は拒否)
+  PRIVATE_NOTES_DIR       平文の置き場(既定 /dev/shm/notes。無い環境では $TMPDIR/private-notes-<user>。リポジトリの中は拒否)
   PRIVATE_NOTES_AGE_KEY   秘密鍵そのもの(クラウドのセッション用)
   PRIVATE_NOTES_IDENTITY  鍵ファイルのパス(既定 ~/.config/age/private-notes.txt / .age)
 
@@ -56,7 +64,7 @@ check_work_dir() {
     *) die "PRIVATE_NOTES_DIR は絶対パスにしてください: $WORK" ;;
   esac
   local parent; parent=$(dirname "$WORK")
-  [ -d "$parent" ] || die "置き場の親ディレクトリがありません: $parent"
+  [ -d "$parent" ] || die "置き場の親ディレクトリがありません: $parent（PRIVATE_NOTES_DIR で別の場所を指定できます）"
 }
 
 # ---- 秘密鍵の取り出し(値は画面にもファイルにも出さない) ----------------------
@@ -138,7 +146,7 @@ cmd_open() {
     [ -e "$f" ] || continue
     base=$(basename "$f" .age)
     decrypt_to_stdout "$f" > "$WORK/$base"
-    printf '%s  %s\n' "$(sha256sum < "$WORK/$base" | cut -d' ' -f1)" "$base" >> "$WORK/$MANIFEST_NAME"
+    printf '%s  %s\n' "$(sha256 < "$WORK/$base")" "$base" >> "$WORK/$MANIFEST_NAME"
     n=$((n + 1))
   done
   [ "$n" -gt 0 ] || die "暗号文が1件もありません: $ENC_DIR"
@@ -178,7 +186,7 @@ cmd_close() {
     [ -f "$f" ] || continue
     base=$(basename "$f")
     case "$base" in "$MANIFEST_NAME"|.*) continue ;; esac
-    new=$(sha256sum < "$f" | cut -d' ' -f1)
+    new=$(sha256 < "$f")
     old=$(awk -v b="$base" '$2 == b { print $1 }' "$WORK/$MANIFEST_NAME" 2>/dev/null || true)
     if [ -z "$old" ]; then
       case "$base" in
@@ -231,7 +239,7 @@ cmd_status() {
     [ -f "$f" ] || continue
     base=$(basename "$f")
     case "$base" in "$MANIFEST_NAME"|.*) continue ;; esac
-    new=$(sha256sum < "$f" | cut -d' ' -f1)
+    new=$(sha256 < "$f")
     old=$(awk -v b="$base" '$2 == b { print $1 }' "$WORK/$MANIFEST_NAME" 2>/dev/null || true)
     [ "$old" = "$new" ] || dirty=$((dirty + 1))
   done

@@ -8,5 +8,5 @@
 
 AI が `HANDOVER.md` を読んで初期化し、「あなたがやること」を報告します。初期化が終わると、この README は自由に書き換えてかまいません。
 
-- 雛形の版: claude-workspace-template v1.0.6（2026-09-09）
+- 雛形の版: claude-workspace-template v1.0.9（2026-09-25）
 - ライセンス: MIT（`tools/TEMPLATE-LICENSE.txt`。雛形のファイルに対するもので、あなたが書く記録には及びません）

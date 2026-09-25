@@ -1,6 +1,6 @@
 # HANDOVER — このワークスペースを初期化する手順（Claude Code が読む）
 
-<!-- claude-workspace-template v1.0.6（2026-09-09） -->
+<!-- claude-workspace-template v1.0.9（2026-09-25） -->
 
 **読者は Claude Code。** 利用者が「`HANDOVER.md` を読んで、書いてあるとおりに初期化して」と頼んだセッション、または
 配布ページの一言「https://template.reanic.page にアクセスして、私の執事をここに呼んで」を貼ったセッションで読む。
@@ -23,14 +23,15 @@
 | 区分 | ファイル | 役割 |
 | --- | --- | --- |
 | 必須 | `CLAUDE.md` | 毎セッション読まれるルールブック |
-| 必須 | `.claude/settings.json` `.claude/hooks/session-start.sh` `.claude/hooks/record-check.py` | 記憶の自動読み込み（SessionStart）と記録漏れの検知（Stop） |
-| 必須 | `memory/` `research/` | 記憶の置き場（索引2枚は毎セッション注入） |
+| 必須 | `.claude/settings.json` `.claude/hooks/session-start.sh` `.claude/hooks/record-check.sh` `.claude/hooks/record-check.py` | 記憶の自動読み込み（SessionStart）と記録漏れの検知（Stop。登録されているのは `record-check.sh` で、Python を探して `record-check.py` を起動する） |
+| 必須 | `memory/` `research/` | 記憶の置き場（索引2枚の、目印 `<!-- INJECT-CUT -->` より上が毎セッション注入される） |
 | 必須 | `tools/index-health.py` `tools/index-tidy.md` `tools/index-tidy.log` | 索引の点検と棚卸しの手順 |
 | 必須 | `.gitattributes` `.gitignore` | 改行コードの固定と、一時ファイル・平文の誤コミット防止 |
 | 任意 | `.mcp.json.example` | 外部サービス接続（MCP）の雛形 |
 | 任意 | `tools/setup-script.sh` | クラウド版の導入物の一覧（環境ダイアログに貼る写し） |
 | 任意 | `memory/private/` `tools/private-notes.sh` | 非公開メモ（暗号化した記録） |
 | 任意 | `tools/make-standalone.py` | デスクトップ版でレポートをブラウザで開くための包み |
+| 任意 | `tools/OPTIONS.md` | 動作設定のオプション（相談役 advisor など）を後から足す・戻す手順 |
 
 **この手順が終わると**: 次に開いた新しいセッションから、索引2枚が自動で読み込まれ、記録を忘れると終了時に確認が入る。
 
@@ -129,7 +130,7 @@ git ls-files -s .claude/hooks tools | grep -v '^100755' | grep -E '\.(sh|py)$' &
 python3 -c 'import json; json.load(open(".claude/settings.json")); print("settings.json OK")'
 printf '{"session_id":"handover-test"}' | CLAUDE_PROJECT_DIR="$(pwd)" .claude/hooks/session-start.sh \
   | python3 -c 'import json,sys; c=json.load(sys.stdin)["hookSpecificOutput"]["additionalContext"]; print(len(c),"字を注入"); print(c[:300])'
-ls .claude/state/            # handover-test.base と notes-chars ができている
+ls .claude/state/            # handover-test.base・notes-chars・inject-size ができている
 rm -f .claude/state/handover-test.base
 python3 tools/index-health.py    # 「INDEX健全性: 問題なし(…)」が出ること
 echo '{}' | .claude/hooks/record-check.sh; echo "record-check exit=$?"   # 0 であること(判断材料が無いので黙って通る)
@@ -142,9 +143,9 @@ echo '{}' | .claude/hooks/record-check.sh; echo "record-check exit=$?"   # 0 で
 
 1. `memory/YYYY-MM-DD-setup.md` を作る（今日の日付）。内容: テンプレートの版、判定した環境、3章で決めたこと、
    有効化していない任意モジュール、利用者にやってもらうこと（6章）。
-2. `memory/INDEX.md` の表に1行足す: `| YYYY-MM-DD | このワークスペースを初期化した（テンプレート v1.0.6） | [詳細](YYYY-MM-DD-setup.md) |`
+2. `memory/INDEX.md` の「セッションの記録」の表の先頭（目印 `<!-- INJECT-CUT -->` より上）に1行足す: `| YYYY-MM-DD | このワークスペースを初期化した（テンプレート v1.0.9） | [詳細](YYYY-MM-DD-setup.md) |`
 3. `git mv HANDOVER.md tools/HANDOVER.md`（初期化後の置き場。`CLAUDE.md` はこの場所を指している）。
-4. コミットする。メッセージは `初期化: claude-workspace-template v1.0.6 を導入`。
+4. コミットする。メッセージは `初期化: claude-workspace-template v1.0.9 を導入`。
    - クラウド版: ハーネスが指定した作業ブランチでコミット → `CLAUDE.md`「運用ルール」の手順で `main` にマージして push。
    - デスクトップ版: 最初のコミットは `main` に直接でよい。以後はブランチを切る（補足を参照）。リモートがあれば push する
      （リモート名や既定ブランチ名が `origin` `main` でなければ読み替える）。
@@ -175,7 +176,7 @@ echo '{}' | .claude/hooks/record-check.sh; echo "record-check exit=$?"   # 0 で
    （例: `git bundle create <保存先>/workspace.bundle --all`。丸ごとの複製でもよい）。
 
 **任意で後から足せること**（頼まれたら7章）: 外部サービス接続（MCP）／コネクタ／棚卸しの自動実行（Routine・クラウド版のみ）／
-非公開メモ（暗号化した記録）／他リポジトリの台帳。
+非公開メモ（暗号化した記録）／他リポジトリの台帳／動作設定のオプション（相談役 advisor・ultracode の無効化など）。
 
 ## 7. 任意モジュールの有効化（頼まれたときに読む）
 
@@ -221,6 +222,36 @@ echo '{}' | .claude/hooks/record-check.sh; echo "record-check exit=$?"   # 0 で
 
 コードを別リポジトリで扱い始めたら `memory/REPOS.md` に1行足す。複数リポジトリを1つのセッションに入れると
 フックが動かないことを、そのセッションの最初に思い出す（`CLAUDE.md`「他リポジトリの開発」）。
+
+### 7-6. 動作設定のオプション（相談役 advisor など）
+
+**手順と一覧の正は `tools/OPTIONS.md`。** 要点:
+
+1. 書く先は環境で決まる。**デスクトップ版は `.claude/settings.local.json`（Git 管理外・本人だけに効く）、
+   クラウド版は `.claude/settings.json`（コミットする。自動実行を含む全セッションに効く）**——クラウド版は毎回リポジトリを取り直すので、
+   Git 管理外のファイルは残らない。
+2. 書く前に「何が変わるか・前提・費用・書く先・戻し方」を示して同意を取る。
+3. 既存の内容を読んでキーを1つ足すだけにし、書いた直後に `python3 -m json.tool` で壊れていないかを確かめる。
+4. `memory/` に記録する。戻すときはキーを消す。
+
+### 7-7. 旧版で導入したワークスペースを、この版に合わせる（頼まれたときに読む）
+
+利用者に「新しい版に合わせて」と頼まれたときの手順。**記録（`memory/` `research/` の中身）は1行も消さない・書き換えない。**
+変えるのは仕組みのファイルと、索引2枚への目印 `<!-- INJECT-CUT -->` の挿入だけ。
+
+1. 新しい版の zip を取得し、**リポジトリの外**（`/tmp` など）に展開する（2章(c)と同じ取得方法。sha256 を控える）。
+2. 仕組みのファイルを展開物で上書きする: `.claude/hooks/` の3本・`tools/index-health.py`・`tools/index-tidy.md`・`tools/OPTIONS.md`・
+   `tools/setup-script.sh`・`tools/make-standalone.py`・`tools/private-notes.sh`・`tools/TEMPLATE-LICENSE.txt`、
+   それと展開物の `HANDOVER.md` を `tools/HANDOVER.md` へ。**上書きの前に** `tools/index-tidy.md` 冒頭の Routine の表（trigger ID など）を控え、上書き後に書き戻す。
+3. **上書きしないもの**: `CLAUDE.md`（利用者の運用ルールが入っている）と `.claude/settings.json`（利用者が足した設定が消える）。
+   新しい版と見比べて差分を示し、取り込むかを利用者に聞く（`.claude/settings.json` はフックの登録が違うときだけ直す）。
+4. 索引2枚に目印を入れる（行の中身は変えない）:
+   - `memory/INDEX.md`: 節の順を「継続中の宿題 → 横断的な学び → セッションの記録」に並べ替え、記録の表の中で、
+     直近の日付2つぶんの行の直後に `<!-- INJECT-CUT -->` の1行を入れる。
+   - `research/INDEX.md`: `## 進行中` の表の直後（`## 完了・保留` の前）に `<!-- INJECT-CUT -->` の1行を入れる。
+   - 旧版の `memory/ARCHIVE.md`・`research/ARCHIVE.md` はそのまま残す（リンクが生きていて、点検も見る）。今後そこへは移さない。
+5. `python3 tools/index-health.py` で「窓が無い」の指摘が出ないことを確かめ、4章の手順でフックを手で動かして確かめる。
+6. `memory/` に記録を残し（どの版からどの版へ・何を上書きし何を残したか）、コミットする。
 
 ---
 

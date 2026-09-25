@@ -75,11 +75,15 @@ json_escape() {
   printf '%s' "$s"
 }
 
+# jq の --rawfile は jq 1.6 から(1.5 のマニュアルには無い)。古い jq が入っている環境でそのまま使うと
+# 出力が空になり、注入が表示なしに消える。使える jq のときだけ jq を使い、そうでなければ次の手段へ倒す。
+have_jq_rawfile() { have jq && jq -n --rawfile x /dev/null 'null' >/dev/null 2>&1; }
+
 # 注入する本文は標準入力(パイプ)か一時ファイルで渡す。環境変数や引数で渡すと、索引が
 # 約43,000字(1引数 128KiB)を超えたところで "Argument list too long" になり注入が丸ごと消える。
 # 同じ理由で本文を export しない(子プロセスの環境にも同じ上限が掛かる)。
 emit_context() {
-  if have jq; then
+  if have_jq_rawfile; then
     local tmp; tmp="$(mktemp 2>/dev/null || printf '%s' "$ROOT/.claude/state/context.$$")"
     printf '%s' "$CONTEXT" > "$tmp"
     jq -n --rawfile content "$tmp" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $content}}'
@@ -272,8 +276,29 @@ for index_file in "${INDEX_FILES[@]}"; do
   fi
   if grep -q '^[[:space:]]*<!-- INJECT-CUT' "$index_file" 2>/dev/null; then
     context+="$(awk '/^[[:space:]]*<!-- INJECT-CUT/{exit} {print}' "$index_file")"
-    below_count="$(sed -n '/^[[:space:]]*<!-- INJECT-CUT/,$p' "$index_file" | grep -oE '#[0-9]+' | wc -l | tr -d ' \n' || true)"
-    context+=$'\n\n'"> **（この下に完了テーマ ${below_count} 件の名前一覧があるが、注入していない。新しいテーマフォルダを作る前に、必ず \`ls research/\` か \`research/INDEX.md\` 本体で既存テーマを確認すること。）**"
+    below="$(sed -n '/^[[:space:]]*<!-- INJECT-CUT/,$p' "$index_file")"
+    # 案内文はファイルごとに変える。research は「テーマ」、memory は「セッション記録の行」。
+    # 文言と件数が中身と食い違うと、それ自体が事故型「腐った記述」になる。0件なら何も足さない。
+    case "$index_file" in
+      */research/INDEX.md)
+        # 表の行 `| NN |` と、旧版の名前一覧の `#NN`(バッククォート付き)の両方を数える
+        below_count="$(printf '%s' "$below" | grep -oE '`#[0-9]+`|^\| *[0-9]+ *\|' | wc -l | tr -d ' \n' || true)"
+        if [ "${below_count:-0}" -gt 0 ] 2>/dev/null; then
+          context+=$'\n\n'"> **（この下に完了テーマ ${below_count} 件があるが、注入していない。新しいテーマフォルダを作る前に、必ず \`ls research/\` か \`research/INDEX.md\` 本体で既存テーマを確認すること。）**"
+        fi
+        ;;
+      */memory/INDEX.md)
+        below_count="$(printf '%s' "$below" | grep -cE '^\| *20[0-9][0-9]-' | tr -d ' \n' || true)"
+        also=""
+        if [ -f "$ROOT/memory/ARCHIVE.md" ]; then also="（旧版から更新した場合は \`memory/ARCHIVE.md\` も）"; fi
+        if [ "${below_count:-0}" -gt 0 ] 2>/dev/null; then
+          context+=$'\n\n'"> **（この下に古いセッション記録 ${below_count} 行があるが、注入していない。過去に同じ相談をしていないか確かめるときは \`memory/INDEX.md\` 本体${also}を開くこと。）**"
+        fi
+        ;;
+      *)
+        context+=$'\n\n'"> **（この下は注入していない。全文は \`${index_file#"$ROOT"/}\` にある。）**"
+        ;;
+    esac
   else
     context+="$(cat "$index_file")"
   fi
@@ -287,12 +312,32 @@ for note in "$behind_note" "$setup_note" "$health_note"; do
   notes+="$note"
 done
 
+index_context="$context"
 if [ -z "$context" ]; then
   # 注入するものが無くても、警告だけは出す価値がある。
   [ -n "$notes" ] || exit 0
   context="$notes"
 else
   [ -z "$notes" ] || context="$notes"$'\n\n---\n\n'"$context"
+fi
+
+# --------------------------------------------------------------------------
+# (3-c) 回復行 — **出力のいちばん先頭に置く**。
+#
+# 万一この出力がハーネスに退避されても、会話に載る先頭2,000字は必ず生き残る。
+# **そこに回復手順が書いてあれば、退避は静かな事故ではなくなる。**
+# 本家で実測した12回の注入では、この行が無かったために「継続中の宿題」も
+# 「進行中テーマ」もプレビューの外にあり、退避に気づかないまま作業が進んでいた。
+# 短く保つこと(先頭2,000字を食うため)。索引を注入しない回(警告だけ)には付けない。
+# --------------------------------------------------------------------------
+if [ -n "$index_context" ]; then
+  context="> **この行が見えていて、下の「継続中の宿題」が見えないなら、注入は途中で失われています。**
+> その場合は \`<persisted-output>\` が示す退避ファイルを \`Read\` するか、\`memory/INDEX.md\` と
+> \`research/INDEX.md\` を自分で開いてから作業を始めてください。
+
+---
+
+$context"
 fi
 
 # --------------------------------------------------------------------------
@@ -335,24 +380,26 @@ fi
 # --------------------------------------------------------------------------
 # (4) ハーネスの注入上限で、こちらから先に切り詰める。
 #
-# 本家の環境で実測: フック出力が17,352字のとき、ハーネスは
-#   "Output too large (16.9KB). Full output saved to: ... Preview (first 2KB):"
-# として**全文をファイルへ退避し、会話には先頭2KBのプレビューしか載せなかった。**
-# 報告値の 16.9KB は 17352÷1024 に一致するので、**単位は字**(バイトではない)。
-# 上限は 16,384字(16KiB) と推定される。
+# **本家で実測しなおした結果、以前の推定(16,384字)は誤りだった。**
+# 本家に残っていたセッション開始時の注入12件を全部測ったところ、**12件すべてが
+# ファイルへ退避されていた**(会話に載るのは先頭2,000字だけ)。退避された最小は14,496字で、
+# 旧 INJECT_LIMIT=15,800 は**一度も退避を防げていなかった**。
+# 単位は「字」(ハーネスの報告値 "14.9KB" は 15,233÷1024 に一致し、バイト数とは不一致)。
+# Claude Code 本体もフックの追加コンテキストを **10,000字** で打ち切る定数を持っており、
+# ハーネス自身の「安全圏」は1万字である。**だから上限はその内側の 9,600字に置く。**
 #
 # **これが最悪の壊れ方**である理由は、フックが正常終了しエラーも出ないこと。
-# 「継続中の宿題」が丸ごと見えないまま1セッション進み、決着済みの判断を
-# 利用者にもう一度求める事故が実際に起きた。
+# フックが「自分で切った」と報告するので、防護が効いているように見えてしまう。
 #
 # **だから黙って消させない。** 上限より手前でこちら側が切り、
 # **何字落としたかと、どこを読み直せばよいかを本文に書く。**
+# さらに出力の先頭に回復行((3-c))を置き、実寸を(5)で記録して次回の点検が確かめる。
 # 切る場所は末尾(research/INDEX.md の後ろ側)で、行の途中では切らない。
 #
 # python が無い環境では bash の文字数(UTF-8 ロケール)で同じ切り方をする。
 # `wc -m` はバイト数を返す環境があるので使わない。
 # --------------------------------------------------------------------------
-INJECT_LIMIT=15800   # 推定上限16,384字に対する安全側の値
+INJECT_LIMIT=9600    # Claude Code 本体の上限(10,000字)の内側。本家の実測では退避の最小は14,496字
 
 if have_py; then
   context="$(printf '%s' "$context" | LIMIT="$INJECT_LIMIT" "$PY" -c '
@@ -367,7 +414,7 @@ if len(s) <= limit:
 
 banner_tpl = (
     "> **⚠️ 記憶の注入を切り詰めました（全 {total:,} 字 → {kept:,} 字）。**\n"
-    "> ハーネスは約16,384字を超えるフック出力を**先頭2KBのプレビューだけに差し替える**ため、\n"
+    "> 大きすぎるフック出力はハーネスが**先頭2,000字のプレビューだけに差し替える**ため、\n"
     "> 黙って消えるのを避けてこちら側で先に切っています。\n"
     "> **落としたのは末尾（`research/INDEX.md` の後ろ側）です。**\n"
     "> **既存テーマの続きかどうかを判断する前に、`research/INDEX.md` を直接開いてください。**\n"
@@ -400,7 +447,7 @@ elif [ "${#context}" -gt "$INJECT_LIMIT" ]; then
   cut_nl="${cut%$'\n'*}"
   [ "${#cut_nl}" -gt $((keep / 2)) ] && cut="$cut_nl"
   context="> **⚠️ 記憶の注入を切り詰めました（全 ${total} 字 → ${#cut} 字）。**
-> ハーネスは約16,384字を超えるフック出力を**先頭2KBのプレビューだけに差し替える**ため、
+> 大きすぎるフック出力はハーネスが**先頭2,000字のプレビューだけに差し替える**ため、
 > 黙って消えるのを避けてこちら側で先に切っています。
 > **落としたのは末尾（\`research/INDEX.md\` の後ろ側）です。**
 > **既存テーマの続きかどうかを判断する前に、\`research/INDEX.md\` を直接開いてください。**
@@ -412,6 +459,25 @@ ${cut}
 
 > **⚠️ 上限のためここで打ち切りました（残り $((total - ${#cut})) 字）。全文は \`research/INDEX.md\` にあります。**
 "
+fi
+
+# --------------------------------------------------------------------------
+# (5) **この注入が実際に何字だったかを控える。**
+#
+# 本家では、注入が12回連続でハーネスに退避されていたのに誰も気づかなかった。
+# フックは「自分で切った」と報告するので防護が効いているように見え、
+# **効いていないことを測る仕組みが無かった。** 実寸を残しておけば、
+# 次のセッションの点検(index-health.py)が上限(10,000字)に届いていないかを確かめられる。
+# --------------------------------------------------------------------------
+if [ -n "${notes_state_dir:-}" ] && [ -d "$notes_state_dir" ] && have_py; then
+  printf '%s' "$context" | "$PY" -c '
+import pathlib, sys
+try:
+    n = len(sys.stdin.buffer.read().decode("utf-8"))
+    pathlib.Path(sys.argv[1], "inject-size").write_text(str(n), encoding="utf-8")
+except Exception:
+    pass
+' "$notes_state_dir" 2>/dev/null || true
 fi
 
 CONTEXT="$context"

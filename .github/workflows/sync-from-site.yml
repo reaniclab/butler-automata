@@ -12,7 +12,7 @@ permissions:
   contents: write
 jobs:
   sync:
-    if: github.repository == 'reaniclab/butler-automata'
+    if: github.repository == 'reaniclab/butler-automata' || github.repository == 'reaniclab/spencer-the-butler'
     runs-on: ubuntu-latest
     env:
       EXPECTED: ${{ inputs.sha256 }}
@@ -23,6 +23,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/latest.zip https://template.reanic.page/latest.zip
           echo "${EXPECTED}  /tmp/latest.zip" | sha256sum -c -
           rm -rf /tmp/unpacked && mkdir /tmp/unpacked && unzip -q /tmp/latest.zip -d /tmp/unpacked
+          # 配布物に含まれてはいけないもの: ワークフロー・シンボリックリンク
           test ! -e /tmp/unpacked/.github
           test -z "$(find /tmp/unpacked -type l)"
       - name: Replace files (keep .git and .github)
@@ -35,5 +36,5 @@ jobs:
           git add -A
           if git diff --cached --quiet; then echo "no change"; exit 0; fi
           ver=$(grep -o 'claude-workspace-template v[0-9.]*（[0-9-]*）' CLAUDE.md | head -1)
-          git -c user.name="butler-automata sync" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "配布物を取り込み: ${ver:-latest}"
+          git -c user.name="spencer-the-butler sync" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "配布物を取り込み: ${ver:-latest}"
           git push
